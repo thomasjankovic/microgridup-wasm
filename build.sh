@@ -27,7 +27,11 @@ echo "    First run pulls Emscripten/gcc/Linux base images and compiles QEMU."
 echo "    Expect 10–30 min the first time; subsequent runs use Docker layer cache."
 echo ""
 # --to-js produces out.wasm + out.js + load.js + arg-module.js in the output dir.
-c2w --to-js "$IMAGE" "$STATIC_DIR/"
+#
+# c2w's embedded Dockerfile defaults to cloning container2wasm tag v0.8.4 for
+# build assets, but that tag has since been deleted upstream (no tags remain
+# on github.com/ktock/container2wasm at all). Override to clone `main` instead.
+c2w --to-js --build-arg SOURCE_REPO_VERSION=main "$IMAGE" "$STATIC_DIR/"
 
 echo ""
 echo "Done. Run:  python server.py"

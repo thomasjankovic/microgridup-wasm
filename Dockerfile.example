@@ -5,7 +5,8 @@ WORKDIR /app
 # Simulate a minimal microgridup-like job:
 # reads /data/input/config.json, does some work, writes /data/output/result.html
 # /data is bind-mounted from the browser at runtime (see static/main.js).
-RUN pip install --no-cache-dir jinja2 && mkdir -p /data/input /data/output
+RUN pip install --no-cache-dir "numpy<2" "OpenDSSDirect.py" jinja2 && \
+    mkdir -p /data/input /data/output
 
 COPY entrypoint.py .
 

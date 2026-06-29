@@ -24,12 +24,24 @@ function setStatus(msg, cls) {
 
 // ── Terminal ──────────────────────────────────────────────────────────────────
 const term = new Terminal({
-  cols: 120, rows: 30, cursorBlink: true,
+  cols: 120, rows: 30, cursorBlink: true, scrollback: 10000,
   theme: { background: '#0d0d0d', foreground: '#e0e0e0' },
   fontFamily: 'Menlo, Monaco, "Courier New", monospace',
   fontSize: 13,
 });
 term.open(document.getElementById('terminal'));
+
+// Intercept every write to the terminal to capture raw PTY output.
+// Scanning the xterm.js buffer is unreliable (viewport/scrollback indexing
+// quirks mean lines can be missed). The raw write stream is authoritative.
+let rawCapture = '';
+const _origTermWrite = term.write.bind(term);
+term.write = (data, callback) => {
+  try {
+    rawCapture += typeof data === 'string' ? data : new TextDecoder('utf-8').decode(data);
+  } catch (_) {}
+  return _origTermWrite(data, callback);
+};
 
 // ── OPFS ──────────────────────────────────────────────────────────────────────
 let opfsRoot = null;
@@ -60,6 +72,7 @@ startBtn.addEventListener('click', async () => {
   startBtn.disabled = true;
   openOutputBtn.disabled = true;
   term.clear();
+  rawCapture = '';  // reset for this run
   setStatus('Booting Linux kernel (first boot ~15–30 s)…', 'running');
 
   try {
@@ -133,46 +146,65 @@ async function runContainer(config) {
   // and optionally save them to OPFS.
   Module['postRun'] = Module['postRun'] || [];
   Module['postRun'].push(async () => {
-    setStatus('Container exited — reading outputs…', 'running');
+    setStatus('Container running — reading result…', 'running');
     try {
-      // QEMU exits while its PTY buffer is still draining into xterm.js.
-      // Use onWriteParsed (fires on every incoming data batch) so we react the
-      // moment the sentinels land in the buffer, regardless of how long it takes.
-      function scanBuffer() {
-        const lines = [];
-        for (let i = 0; i < term.buffer.active.length; i++) {
-          const ln = term.buffer.active.getLine(i);
-          if (ln) lines.push(ln.translateToString(true));
+      // Strategy 1: read directly from Emscripten's virtual FS.
+      // Newer container2wasm versions have more reliable 9p write-back.
+      let html;
+      try {
+        const fsData = Module.FS.readFile('/data/output/result.html', { encoding: 'utf8' });
+        if (fsData && fsData.length > 200) {
+          html = fsData;
+          console.log('FS read succeeded, length:', html.length);
         }
-        const beginIdx = lines.findIndex(l => l === '__RESULT_BEGIN__');
-        const endIdx   = lines.findIndex((l, i) => i > beginIdx && l === '__RESULT_END__');
-        return (beginIdx !== -1 && endIdx !== -1) ? { beginIdx, endIdx, lines } : null;
+      } catch (fsErr) {
+        console.log('FS read skipped:', fsErr.message);
       }
 
-      const { beginIdx, endIdx, lines } = await new Promise((resolve, reject) => {
-        const immediate = scanBuffer();
-        if (immediate) { resolve(immediate); return; }
-
-        const timer = setTimeout(() => {
-          disposable.dispose();
-          // Log buffer tail to help diagnose what arrived
-          const tail = [];
+      // Strategy 2: sentinel scan — check rawCapture (raw PTY stream) AND
+      // the xterm.js buffer. The docker-in-browser prototype used only the
+      // xterm buffer, which works when output arrives in small PTY chunks.
+      // When all output arrives in one burst after QEMU exits (no sleep() calls
+      // in the entrypoint), rawCapture may be more reliable.
+      if (!html) {
+        function findSentinel() {
+          // Try raw capture first
+          const bi = rawCapture.indexOf('__RESULT_BEGIN__');
+          if (bi !== -1) {
+            const ei = rawCapture.indexOf('__RESULT_END__', bi);
+            if (ei !== -1) return rawCapture.slice(bi + 16, ei).replace(/\s/g, '');
+          }
+          // Fall back to xterm.js buffer scan
+          const lines = [];
           for (let i = 0; i < term.buffer.active.length; i++) {
             const ln = term.buffer.active.getLine(i);
-            if (ln) { const t = ln.translateToString(true); if (t) tail.push(t); }
+            if (ln) lines.push(ln.translateToString(true));
           }
-          console.log('buffer tail at 2-min timeout:', tail.slice(-30));
-          reject(new Error('result sentinel not found in terminal output'));
-        }, 120_000);  // 2-minute hard timeout
+          const beginIdx = lines.findIndex(l => l === '__RESULT_BEGIN__');
+          const endIdx   = lines.findIndex((l, i) => i > beginIdx && l === '__RESULT_END__');
+          if (beginIdx !== -1 && endIdx !== -1) return lines.slice(beginIdx + 1, endIdx).join('');
+          return null;
+        }
 
-        const disposable = term.onWriteParsed(() => {
-          const r = scanBuffer();
-          if (r) { clearTimeout(timer); disposable.dispose(); resolve(r); }
+        const b64 = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            disposable.dispose();
+            console.log('rawCapture length:', rawCapture.length,
+                        '| rawCapture tail:', rawCapture.slice(-200));
+            reject(new Error('result sentinel not found in terminal output'));
+          }, 120_000);
+
+          function check() {
+            const b = findSentinel();
+            if (b) { clearTimeout(timer); disposable.dispose(); resolve(b); }
+          }
+
+          check();
+          const disposable = term.onWriteParsed(() => check());
         });
-      });
-      const b64   = lines.slice(beginIdx + 1, endIdx).join('');
-      const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-      const html  = new TextDecoder('utf-8').decode(bytes);
+        const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+        html = new TextDecoder('utf-8').decode(bytes);
+      }
       console.log('Decoded result HTML length:', html.length);
       lastHtmlResult = html;
       await saveOutputToOpfs(html);

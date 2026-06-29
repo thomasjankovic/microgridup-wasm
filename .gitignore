@@ -6,3 +6,5 @@ static/load.js
 static/arg-module.js
 static/qemu-system-x86_64.wasm
 static/qemu-system-x86_64.data
+
+.DS_Store

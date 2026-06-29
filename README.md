@@ -1,172 +1,133 @@
-# docker-in-browser — prototype
+# MicrogridUP in Browser — Prototype
 
-Runs a Docker-derived Linux container entirely in the browser via WebAssembly.
-No user data ever leaves the machine. Computation happens client-side.
+**Problem:** NRECA IT policy doesn't let us host MicrogridUP as a web app because it touches confidential utility data. Installing and using Docker to run the app locally can be a technical barrier for MicrogridUP users.
 
-Companion to `client-storage-opfs/` (where computation runs on the server and
-outputs stream to browser OPFS). This prototype takes the opposite approach:
-the server only serves static files, and the entire computation runs in the browser.
+**Research question:** Can we run MicrogridUP in the browser in a containerized environment, eliminating the need for a Docker install and ensuring that data never touches a server?
 
 ---
 
 ## How it works
 
 ```
-Docker image
+Dockerfile
     │
-    │  container2wasm (build step, runs on developer machine)
+    │  build.sh (Docker must be running for this step only)
     ▼
-out.wasm  ◄─── ~RISC-V Linux kernel + container filesystem, compiled to WebAssembly
+qemu-system-x86_64.wasm  +  qemu-system-x86_64.data
     │
-    │  browser loads and runs out.wasm
+    │  browser loads and runs the .wasm
     ▼
-TinyEMU emulator (in WebAssembly)
-    │  emulates a RISC-V CPU running Linux
-    │  user's input config injected as in-memory file
-    │  /app/output mounted to OPFS (persists in browser storage)
+QEMU emulating an x86-64 PC (inside WebAssembly)
+    │  boots a real Linux kernel
+    │  runs the Docker image's filesystem as the VM's disk
+    │  user's input config injected as in-memory file via 9p/virtfs
     ▼
-container entrypoint runs (Python, Julia, whatever is in the image)
+container entrypoint runs (Python, numpy, OpenDSS, etc.)
     │
     ▼
 result.html written to OPFS → opened in a new tab
 ```
 
-The server only ever serves `out.wasm`, `browser.js`, and `index.html`.
-It never sees the user's input data or outputs.
+The server only serves the static files. It never sees the user's input data or outputs.
 
 ---
 
-## Prerequisites
+## Parts of the tool
 
-```bash
-# 1. Docker (to build the test image / pull microgridup image)
+- **WebAssembly (WASM):** low-level binary instruction format that runs in the browser at near-native speed. Docker containers can be compiled into WASM.
+- **QEMU:** a virtual machine emulator. QEMU lets us boot Linux inside a Linux/Mac/Windows host.
+- **container2wasm:** compiles a QEMU VM into WebAssembly. We use it to create `qemu-system-x86_64.wasm`, which emulates an x86-64 PC in the browser and boots a Linux kernel with the Docker image's filesystem as the VM's disk.
+- **Docker:** only used at build time to assemble the image into a filesystem blob (`qemu-system-x86_64.data`).
+- **Emscripten:** compiler that turns QEMU's C source code into WebAssembly.
+- **xterm.js + xterm-pty:** terminal emulator library for the browser, plus a bridge to the Linux VM's PTY.
+- **9p / virtfs:** QEMU mechanism for sharing files between the emulated VM and the host (in this case, the browser's in-memory filesystem, MEMFS). Somewhat buggy in this context — we use `Module.FS.readFile` to read outputs rather than relying on write-back.
+- **Origin Private File System (OPFS):** browser API for a private, persistent file system scoped per website. Result files are saved here at the end of a run.
 
-# 2. container2wasm CLI — download the pre-built binary (no Go required)
-#    https://github.com/ktock/container2wasm/releases
-#    Pick darwin-arm64 (Apple Silicon) or darwin-amd64 (Intel):
-curl -L https://github.com/ktock/container2wasm/releases/latest/download/container2wasm-$(uname -m | sed s/x86_64/amd64/ | sed s/arm64/arm64/)-darwin.tar.gz | tar xz
-sudo mv container2wasm /usr/local/bin/
-# browser.js is also in the tarball — move it somewhere handy:
-# sudo mv browser.js /usr/local/bin/  (build.sh will find it next to the binary)
+---
 
-# 3. Python deps for the dev server
-python -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-```
+## Why we need a VM (QEMU)
+
+MicrogridUP depends on machine-code binaries that can't run in plain WASM:
+
+- **OpenDSSDirect.py** relies on `dss_python_backend`, which ships architecture-specific `.so` compiled binaries for x86-64 Linux.
+- **Julia's JIT compiler** requires native binaries — LLVM compiles functions to machine code for a specific CPU at call time.
+  - Can Julia's JIT emit WASM instead of machine code? Two experimental attempts: [WebAssemblyCompiler.jl](https://github.com/tshort/WebAssemblyCompiler.jl) and [julia-wasm](https://github.com/Keno/julia-wasm)
+  - Even if we solve JIT → WASM, Julia Tasks rely on swapping CPU stack pointers cheaply. WASM doesn't expose that. Experimental: [stack-switching](https://github.com/WebAssembly/stack-switching)
+- **Other MicrogridUP machine code:** pulp, nrel-pysam, pandapower, shapely, pyproj, numpy, scipy, scikit-learn — all ship `.so` files built for specific CPU + OS + Python versions.
+
+For security reasons, browsers never give a webpage direct access to run native binaries — browsers can only execute WASM. WASM can't run a `.so` built for a specific Python + OS + CPU combination.
+
+The only alternative to emulating the CPU in the browser is recompiling everything to WASM natively. [Pyodide](https://pyodide.org) offers numpy, scipy, pandas, and scikit-learn. No WASM compiler exists for OpenDSS, the CBC solver, or Julia.
+
+---
+
+## Prototype
+
+`build.sh` converts the Docker image to WASM (Docker must be running for this step only).
+
+Open the webpage at `localhost:8080` and click **Start container** → Linux boots inside QEMU-inside-WASM. The entrypoint script runs three proof layers:
+
+1. **Linux environment fingerprint:** kernel version, CPU model (reported as `QEMU Virtual CPU version 2.5+`), core count, distro, Python version.
+2. **numpy computation:** imports numpy (which relies on compiled native x86-64 `.so` libraries), reports the extension filename to prove architecture-specific code ran (`_multiarray_umath.cpython-311-x86_64-linux-gnu.so`), and runs a 200×200 matrix multiplication.
+3. **OpenDSS native library:** imports OpenDSSDirect.py (which relies on `dss_python_backend` compiled native libraries), reports the engine version and native `.so` filenames. Full power flow solve is skipped — the C++ sparse-matrix solver is too slow under emulation without JIT'd native code, but the library loads and runs.
+
+The result page is opened from OPFS. No data is ever transferred to the server. No calculations happen on the server. The server only serves the static webpage. The `.wasm` bundle houses everything: the Linux boot, Docker container, numpy, OpenDSS, Python files, and HTML result generation.
+
+---
+
+## What gets hosted
+
+If deployed to AWS (CloudFront + S3, or EC2), users only need a browser — no local install:
+
+| File | Size | Description |
+|---|---|---|
+| `index.html` | 3.4 KB | page UI |
+| `main.js` | 10 KB | container2wasm wiring + OPFS output handling |
+| `out.js` | 271 KB | Emscripten glue code |
+| `load.js` | 7 KB | container2wasm loader |
+| `arg-module.js` | 1 KB | argument handling |
+| `qemu-system-x86_64.wasm` | 39 MB | QEMU compiled to WASM |
+| `qemu-system-x86_64.data` | 366 MB | Docker image filesystem blob |
+
+Users open the URL, the browser downloads everything, all computation happens locally. The first load is slow (405 MB download); subsequent visits use the browser cache.
+
+**Hosting note:** the two COOP/COEP headers (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`) are required for `SharedArrayBuffer`, which QEMU needs. Plain S3 static hosting can't set custom headers — use CloudFront with a Response Headers Policy, or run the included `server.py` on EC2/ECS.
+
+---
+
+## Scaling issues
+
+- The MicrogridUP Docker image is ~4 GB. Packaged as a WASM-bootable disk blob, it became an 11 GB `qemu-system-x86_64.data` file.
+- The browser hung and became unresponsive trying to load the 11 GB file.
+- WASM (wasm32) has a hard 4 GB linear memory address limit — the full image is fundamentally infeasible today.
+- The prototype `.data` file is 366 MB by comparison.
+
+---
+
+## Future investigation
+
+- **wasm64:** raises the memory ceiling to 16 GB. Browser support is still experimental but actively developing. This is the most direct path to running the full MicrogridUP image.
+- **CheerpX:** JIT-compiles x86 to WASM at runtime (~2–5× slower than native vs. our current ~10–20×). Requires serving the image as a network block device rather than a flat file — more infrastructure work but better performance.
+- **Trimmed image:** strip dev tools, test dependencies, and unused packages from the MicrogridUP image to reduce the `.data` size as much as possible before tackling the memory ceiling.
 
 ---
 
 ## Build
 
 ```bash
+# Docker must be running
 chmod +x build.sh
-
-# Option A: build the small example image in this repo (fast, ~200 MB wasm)
 ./build.sh
-
-# Option B: convert the real microgridup image (slow, ~2–4 GB wasm, ~20 min)
-./build.sh ghcr.io/nreca-bts/microgridup:main
 ```
 
-`build.sh` produces:
-- `static/out.wasm` — the WASM bundle (gitignored — too large)
-- `static/browser.js` — container2wasm's browser runtime (gitignored)
-
----
+Produces `static/qemu-system-x86_64.wasm` and `static/qemu-system-x86_64.data` (both gitignored — too large for git).
 
 ## Run
 
 ```bash
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
 python server.py
 ```
 
 Open **http://localhost:8080** in Chrome or Edge (Chromium required for OPFS).
-
-1. Edit the JSON config in the textarea (or leave the default).
-2. Click **Start container**.
-3. Watch the xterm.js terminal — Linux boots, Python runs, outputs appear.
-4. Click **Open output HTML** when done.
-
----
-
-## Performance expectations
-
-| Workload | Native Docker | Browser (emulated) |
-|---|---|---|
-| Python script, no C ext | ~2 s | ~10–20 s |
-| Python + numpy/scipy | ~10 s | ~1–3 min |
-| Julia (first run, JIT warmup) | ~30 s | ~5–20 min |
-| Full microgridup run | ~5–15 min | **unknown — needs testing** |
-
-The "10× slower" figure from the planning notes applies to pure emulation.
-container2wasm uses TinyEMU which interprets RISC-V — it does not JIT-compile,
-so it sits at the slower end of that range. CheerpX (webvm.io) JIT-compiles x86
-and would be meaningfully faster, but requires porting away from container2wasm.
-
-Julia is the biggest risk: Julia's own JIT runs on top of an emulated CPU, which
-creates double-JIT overhead. Test the real image before assuming this is viable.
-
----
-
-## File layout
-
-```
-docker-in-browser/
-├── README.md
-├── Dockerfile.example      # small test image (Python, mimics microgridup flow)
-├── entrypoint.py           # script baked into the test image
-├── build.sh                # converts Docker image → static/out.wasm + browser.js
-├── server.py               # dev server (sets required COOP/COEP headers)
-├── requirements.txt        # flask
-├── static/
-│   ├── index.html          # terminal UI
-│   ├── main.js             # container2wasm wiring + OPFS output handling
-│   ├── out.wasm            # [generated by build.sh, gitignored]
-│   └── browser.js          # [generated by build.sh, gitignored]
-└── .gitignore
-```
-
----
-
-## Why COOP/COEP headers are required
-
-container2wasm uses `SharedArrayBuffer` to share memory between the emulated CPU
-thread and the I/O thread. Browsers restrict `SharedArrayBuffer` to pages that
-opt in via two HTTP response headers:
-
-```
-Cross-Origin-Opener-Policy: same-origin
-Cross-Origin-Embedder-Policy: require-corp
-```
-
-`server.py` sets these on every response. Without them the WASM will fail to start
-with a `SharedArrayBuffer is not defined` error.
-
----
-
-## Comparison: three packaging approaches for microgridup
-
-| | Current Docker | OPFS prototype | This prototype |
-|---|---|---|---|
-| **Computation** | User's machine | NRECA server | User's browser |
-| **User data location** | User's machine | Browser (OPFS) | Browser (OPFS) |
-| **Install burden** | Docker required | None | None |
-| **Performance** | Native | Native (server) | 5–20× slower |
-| **Offline capable** | Yes | No | Yes (after first load) |
-| **Data leaves machine** | No | No (server uses tempdir only) | No |
-
----
-
-## Next steps if the prototype succeeds
-
-1. **Benchmark** the real `ghcr.io/nreca-bts/microgridup:main` image — is the
-   slowdown acceptable for actual users?
-2. **Disk image size**: the `.wasm` bundle contains the full container filesystem.
-   The microgridup image is large. Consider a trimmed image that strips dev tools.
-3. **CheerpX upgrade path**: if performance is not acceptable, CheerpX (webvm.io)
-   offers JIT-compiled x86 emulation at ~2–5× slower than native. It requires
-   serving the image as a block device rather than a WASM file — more infrastructure
-   work but better speed.
-4. **OPFS persistence across sessions**: the current prototype opens output once.
-   Extend it to list past jobs from OPFS, similar to `client-storage-opfs/`.
